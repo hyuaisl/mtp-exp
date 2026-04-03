@@ -86,12 +86,12 @@ class FinetuneConfig:
     # Fine-tuning Parameters
     batch_size: int = 4                                            # Fine-tuning batch size
     max_steps: int = 40_000       # 약 20 epoch                              # Max number of fine-tuning steps
-    save_steps: int = 10000                                         # Interval for checkpoint saving
+    save_steps: int = 50_000                                         # Interval for checkpoint saving
     learning_rate: float = 5e-4                                     # Fine-tuning learning rate
     grad_accumulation_steps: int = 4                                # Gradient accumulation steps
     image_aug: bool = True                                          # Whether to train with image augmentations
     shuffle_buffer_size: int = 100_000                              # Dataloader shuffle buffer size (can reduce if OOM)
-    save_latest_checkpoint_only: bool = True                        # Whether to save only one checkpoint per run and
+    save_latest_checkpoint_only: bool = False                        # Whether to save only one checkpoint per run and
                                                                     #   continually overwrite the latest checkpoint
                                                                     #   (If False, saves all checkpoints)
     val_steps: int = 800                                            # 한 epoch당 2번 검증       
@@ -107,7 +107,7 @@ class FinetuneConfig:
 
     # Tracking Parameters
     wandb_project: str = "openvla"                                  # Name of W&B project to log to (use default!)
-    wandb_entity: str = "stanford-voltron"                          # Name of entity to log under
+    wandb_entity: str = "shsh0303sk"               # Name of entity to log under
     run_id_note: Optional[str] = None                               # Extra note for logging, Weights & Biases
 
     # fmt: on
@@ -157,11 +157,11 @@ def compute_val_metrics(vla, val_dataloader, action_tokenizer, device_id, num_ba
             total_l1 += torch.nn.functional.l1_loss(continuous_actions_pred, continuous_actions_gt).item()
             count += 1
         
-        vla.train()
+    vla.train()
 
-        if count == 0:
-            return float("inf"), 0.0, float("inf")
-        return total_loss / count, total_accuracy / count, total_l1 /count
+    if count == 0:
+        return float("inf"), 0.0, float("inf")
+    return total_loss / count, total_accuracy / count, total_l1 /count
 
 @draccus.wrap()
 def finetune(cfg: FinetuneConfig) -> None:
@@ -190,9 +190,7 @@ def finetune(cfg: FinetuneConfig) -> None:
 
     # Start =>> Build Directories
     run_dir, adapter_dir = cfg.run_root_dir / exp_id, cfg.adapter_tmp_dir / exp_id
-    best_dir = cfg.run_root_dir / (exp_id + "--best")
     os.makedirs(run_dir, exist_ok=True)
-    os.makedirs(best_dir, exist_ok=True)
 
     # Quantization Config =>> only if LoRA fine-tuning
     quantization_config = None
@@ -303,7 +301,7 @@ def finetune(cfg: FinetuneConfig) -> None:
         cfg.dataset_name,
         val_batch_transform,
         resize_resolution=tuple(vla.module.config.image_sizes),
-        shuffle_buffer_size=1000,
+        shuffle_buffer_size=3000,
         image_aug=False,
         train=False,
     )
@@ -428,25 +426,10 @@ def finetune(cfg: FinetuneConfig) -> None:
                     patience_counter = 0
 
                     if distributed_state.is_main_process:
-                        print(f"  >> New best val_loss! Saving best checkpoint to {best_dir}")
-                        save_dir = adapter_dir if cfg.use_lora else best_dir
-                        processor.save_pretrained(best_dir)
-                        vla.module.save_pretrained(save_dir)
- 
-                    dist.barrier()
- 
-                    # LoRA merge for best checkpoint
-                    if cfg.use_lora:
-                        base_vla = AutoModelForVision2Seq.from_pretrained(
-                            cfg.vla_path, torch_dtype=torch.bfloat16,
-                            low_cpu_mem_usage=True, trust_remote_code=True
-                        )
-                        merged_vla = PeftModel.from_pretrained(base_vla, adapter_dir)
-                        merged_vla = merged_vla.merge_and_unload()
-                        if distributed_state.is_main_process:
-                            merged_vla.save_pretrained(best_dir)
-                            print(f"  >> Best model saved (merged) at: {best_dir}")
-                        del base_vla, merged_vla
+                        print(f"  >> New best val_loss! Saving adapter to {adapter_dir}")
+                        processor.save_pretrained(adapter_dir)
+                        vla.module.save_pretrained(adapter_dir)
+                        save_dataset_statistics(vla_dataset.dataset_statistics, adapter_dir)
  
                     dist.barrier()
                 else:
@@ -458,54 +441,8 @@ def finetune(cfg: FinetuneConfig) -> None:
                         if distributed_state.is_main_process:
                             print(f"\n[Early Stopping] val_loss did not improve for "
                                   f"{cfg.early_stopping_patience} checks. Stopping training.")
-                            print(f"Best model saved at: {best_dir}")
+                            print(f"Best adapter saved at: {adapter_dir}")
                         break
-
-            # Save Model Checkpoint =>> by default, only keeps the latest checkpoint, continually overwriting it!
-            if gradient_step_idx > 0 and gradient_step_idx % cfg.save_steps == 0:
-                if distributed_state.is_main_process:
-                    print(f"Saving Model Checkpoint for Step {gradient_step_idx}")
-
-                    # If LoRA, we first save adapter weights, then merge into full model; otherwise, default save!
-                    save_dir = adapter_dir if cfg.use_lora else run_dir
-
-                    # Save Processor & Weights
-                    processor.save_pretrained(run_dir)
-                    vla.module.save_pretrained(save_dir)
-
-                # Wait for processor and adapter weights to be saved by main process
-                dist.barrier()
-
-                # Merge LoRA weights into model backbone for faster inference
-                #   =>> Note that merging is slow and can be done post-hoc to speed up training
-                if cfg.use_lora:
-                    base_vla = AutoModelForVision2Seq.from_pretrained(
-                        cfg.vla_path, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True, trust_remote_code=True
-                    )
-                    merged_vla = PeftModel.from_pretrained(base_vla, adapter_dir)
-                    merged_vla = merged_vla.merge_and_unload()
-                    if distributed_state.is_main_process:
-                        if cfg.save_latest_checkpoint_only:
-                            # Overwrite latest checkpoint
-                            merged_vla.save_pretrained(run_dir)
-
-                            print(f"Saved Model Checkpoint for Step {gradient_step_idx} at: {run_dir}")
-                        else:
-                            # Prepare to save checkpoint in new directory
-                            checkpoint_dir = Path(str(run_dir) + f"--{gradient_step_idx}_chkpt")
-                            os.makedirs(checkpoint_dir, exist_ok=True)
-
-                            # Save dataset statistics to new directory
-                            save_dataset_statistics(vla_dataset.dataset_statistics, checkpoint_dir)
-
-                            # Save processor and model weights to new directory
-                            processor.save_pretrained(checkpoint_dir)
-                            merged_vla.save_pretrained(checkpoint_dir)
-
-                            print(f"Saved Model Checkpoint for Step {gradient_step_idx} at: {checkpoint_dir}")
-
-                # Block on Main Process Checkpointing
-                dist.barrier()
 
             # Stop training when max_steps is reached
             if gradient_step_idx == cfg.max_steps:
@@ -514,9 +451,21 @@ def finetune(cfg: FinetuneConfig) -> None:
 
     # log when finish.
     if distributed_state.is_main_process:
-        print(f"\nTraining complete!")
-        print(f"  Latest checkpoint: {run_dir}")
-        print(f"  Best checkpoint:   {best_dir}  (val_loss={best_val_loss:.4f})")
+        print(f"\nTraining complete! Best val_loss={best_val_loss:.4f}")
+        print(f"Merging best LoRA adapter...")
+    
+        if cfg.use_lora:
+            base_vla = AutoModelForVision2Seq.from_pretrained(
+                cfg.vla_path, torch_dtype=torch.bfloat16,
+                low_cpu_mem_usage=True, trust_remote_code=True
+            )
+            merged_vla = PeftModel.from_pretrained(base_vla, adapter_dir)
+            merged_vla = merged_vla.merge_and_unload()
+            merged_vla.save_pretrained(run_dir)
+            processor.save_pretrained(run_dir)
+            save_dataset_statistics(vla_dataset.dataset_statistics, run_dir)
+            print(f"Merged model saved at: {run_dir}")
+            del base_vla, merged_vla
 
 
 if __name__ == "__main__":
