@@ -78,22 +78,25 @@ class FinetuneConfig:
     vla_path: str = "openvla/openvla-7b"                            # Path to OpenVLA model (on HuggingFace Hub)
 
     # Directory Paths
-    data_root_dir: Path = Path("datasets/open-x-embodiment")        # Path to Open-X dataset directory
-    dataset_name: str = "droid_wipe"                                # Name of fine-tuning dataset (e.g., `droid_wipe`)
+    data_root_dir: Path = Path("/home/aisl/Desktop/OpenVLA_MTP_impl/dataset")        
+    dataset_name: str = "mtp_franka"                                # Name of fine-tuning dataset (e.g., `droid_wipe`)
     run_root_dir: Path = Path("runs")                               # Path to directory to store logs & checkpoints
     adapter_tmp_dir: Path = Path("adapter-tmp")                     # Temporary directory for LoRA weights before fusing
 
     # Fine-tuning Parameters
-    batch_size: int = 16                                            # Fine-tuning batch size
-    max_steps: int = 200_000                                        # Max number of fine-tuning steps
-    save_steps: int = 5000                                          # Interval for checkpoint saving
+    batch_size: int = 4                                            # Fine-tuning batch size
+    max_steps: int = 40_000       # 약 20 epoch                              # Max number of fine-tuning steps
+    save_steps: int = 10000                                         # Interval for checkpoint saving
     learning_rate: float = 5e-4                                     # Fine-tuning learning rate
-    grad_accumulation_steps: int = 1                                # Gradient accumulation steps
+    grad_accumulation_steps: int = 4                                # Gradient accumulation steps
     image_aug: bool = True                                          # Whether to train with image augmentations
     shuffle_buffer_size: int = 100_000                              # Dataloader shuffle buffer size (can reduce if OOM)
     save_latest_checkpoint_only: bool = True                        # Whether to save only one checkpoint per run and
                                                                     #   continually overwrite the latest checkpoint
                                                                     #   (If False, saves all checkpoints)
+    val_steps: int = 800                                            # 한 epoch당 2번 검증       
+    val_batches: int = 696                                          # val 데이터 전체 순회
+    early_stopping_patience: int = 5                                # 4000 step 개선 없으면 중단
 
     # LoRA Arguments
     use_lora: bool = True                                           # Whether to use LoRA fine-tuning
@@ -109,6 +112,56 @@ class FinetuneConfig:
 
     # fmt: on
 
+@torch.no_grad()
+def compute_val_metrics(vla, val_dataloader, action_tokenizer, device_id, num_batches):
+    """
+    Calculate validation loss, action_accuracy, L1 loss from val data.
+    Evaluate until num_batches (Total traversal is too late)
+    """
+    vla.eval()
+
+    total_loss = 0.0
+    total_accuracy = 0.0
+    total_l1 = 0.0
+    count = 0
+
+    for batch_idx, batch in enumerate(val_dataloader):
+        if batch_idx >= num_batches:
+            break
+        
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output: CausalLMOutputWithPast = vla(
+                input_ids=batch["input_ids"].to(device_id),
+                attention_mask=batch["attention_mask"].to(device_id),
+                pixel_values=batch["pixel_values"].to(torch.bfloat16).to(device_id),
+                labels=batch["labels"],
+            )
+        
+        total_loss += output.loss.item()
+
+        action_logits = output.logits[:, vla.module.vision_backbone.featurizer.patch_embed.num_patches:-1]
+        action_preds = action_logits.argmax(dim=2)
+        action_gt = batch["labels"][:,1:].to(action_preds.device)
+        mask = action_gt > action_tokenizer.action_token_begin_idx
+
+        if mask.sum() > 0:
+            correct_preds = (action_preds == action_gt) & mask
+            total_accuracy += (correct_preds.sum().float() / mask.sum().float()).item()
+
+            continuous_actions_pred = torch.tensor(
+                action_tokenizer.decode_token_ids_to_actions(action_preds[mask].cpu().numpy())
+            )
+            continuous_actions_gt = torch.tensor(
+                action_tokenizer.decode_token_ids_to_actions(action_gt[mask].cpu().numpy())
+            )
+            total_l1 += torch.nn.functional.l1_loss(continuous_actions_pred, continuous_actions_gt).item()
+            count += 1
+        
+        vla.train()
+
+        if count == 0:
+            return float("inf"), 0.0, float("inf")
+        return total_loss / count, total_accuracy / count, total_l1 /count
 
 @draccus.wrap()
 def finetune(cfg: FinetuneConfig) -> None:
@@ -137,7 +190,9 @@ def finetune(cfg: FinetuneConfig) -> None:
 
     # Start =>> Build Directories
     run_dir, adapter_dir = cfg.run_root_dir / exp_id, cfg.adapter_tmp_dir / exp_id
+    best_dir = cfg.run_root_dir / (exp_id + "--best")
     os.makedirs(run_dir, exist_ok=True)
+    os.makedirs(best_dir, exist_ok=True)
 
     # Quantization Config =>> only if LoRA fine-tuning
     quantization_config = None
@@ -237,6 +292,32 @@ def finetune(cfg: FinetuneConfig) -> None:
         num_workers=0,  # Important =>> Set to 0 if using RLDS; TFDS rolls its own parallelism!
     )
 
+    val_batch_transform = RLDSBatchTransform(
+        action_tokenizer,
+        processor.tokenizer,
+        image_transform=processor.image_processor.apply_transform,
+        prompt_builder_fn=PurePromptBuilder if "v01" not in cfg.vla_path else VicunaV15ChatPromptBuilder,
+    )
+    val_dataset = RLDSDataset(
+        cfg.data_root_dir,
+        cfg.dataset_name,
+        val_batch_transform,
+        resize_resolution=tuple(vla.module.config.image_sizes),
+        shuffle_buffer_size=1000,
+        image_aug=False,
+        train=False,
+    )
+    val_dataloader = DataLoader(
+        val_dataset,
+        batch_size=cfg.batch_size,
+        sampler=None,
+        collate_fn=collator,
+        num_workers=0,
+    )
+
+    best_val_loss = float("inf")
+    patience_counter = 0
+
     # Initialize Logging =>> W&B
     if distributed_state.is_main_process:
         wandb.init(entity=cfg.wandb_entity, project=cfg.wandb_project, name=f"ft+{exp_id}")
@@ -317,6 +398,69 @@ def finetune(cfg: FinetuneConfig) -> None:
                 optimizer.zero_grad()
                 progress.update()
 
+            if (
+                gradient_step_idx > 0 and gradient_step_idx % cfg.val_steps == 0
+                and (batch_idx + 1) % cfg.grad_accumulation_steps == 0
+            ):
+                if distributed_state.is_main_process:
+                    print(f"\n[Step {gradient_step_idx}] Running validation ({cfg.val_batches} batches)...")
+                
+                val_loss, val_acc, val_l1 = compute_val_metrics(
+                    vla, val_dataloader, action_tokenizer, device_id, cfg.val_batches
+                )
+
+                if distributed_state.is_main_process:
+                    print(f"  val_loss={val_loss:.4f}  val_acc={val_acc:.4f}  val_l1={val_l1:.4f}")
+                    print(f"  best_val_loss={best_val_loss:.4f}  patience={patience_counter}/{cfg.early_stopping_patience}")
+
+                    wandb.log(
+                        {
+                            "val_loss": val_loss,
+                            "val_action_accuracy": val_acc,
+                            "val_L1_loss": val_l1,
+                        },
+                        step=gradient_step_idx,
+                    )
+
+                # Check Early Stopping
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    patience_counter = 0
+
+                    if distributed_state.is_main_process:
+                        print(f"  >> New best val_loss! Saving best checkpoint to {best_dir}")
+                        save_dir = adapter_dir if cfg.use_lora else best_dir
+                        processor.save_pretrained(best_dir)
+                        vla.module.save_pretrained(save_dir)
+ 
+                    dist.barrier()
+ 
+                    # LoRA merge for best checkpoint
+                    if cfg.use_lora:
+                        base_vla = AutoModelForVision2Seq.from_pretrained(
+                            cfg.vla_path, torch_dtype=torch.bfloat16,
+                            low_cpu_mem_usage=True, trust_remote_code=True
+                        )
+                        merged_vla = PeftModel.from_pretrained(base_vla, adapter_dir)
+                        merged_vla = merged_vla.merge_and_unload()
+                        if distributed_state.is_main_process:
+                            merged_vla.save_pretrained(best_dir)
+                            print(f"  >> Best model saved (merged) at: {best_dir}")
+                        del base_vla, merged_vla
+ 
+                    dist.barrier()
+                else:
+                    patience_counter += 1
+                    if distributed_state.is_main_process:
+                        print(f"  >> No improvement. patience {patience_counter}/{cfg.early_stopping_patience}")
+ 
+                    if patience_counter >= cfg.early_stopping_patience:
+                        if distributed_state.is_main_process:
+                            print(f"\n[Early Stopping] val_loss did not improve for "
+                                  f"{cfg.early_stopping_patience} checks. Stopping training.")
+                            print(f"Best model saved at: {best_dir}")
+                        break
+
             # Save Model Checkpoint =>> by default, only keeps the latest checkpoint, continually overwriting it!
             if gradient_step_idx > 0 and gradient_step_idx % cfg.save_steps == 0:
                 if distributed_state.is_main_process:
@@ -367,6 +511,12 @@ def finetune(cfg: FinetuneConfig) -> None:
             if gradient_step_idx == cfg.max_steps:
                 print(f"Max step {cfg.max_steps} reached! Stopping training...")
                 break
+
+    # log when finish.
+    if distributed_state.is_main_process:
+        print(f"\nTraining complete!")
+        print(f"  Latest checkpoint: {run_dir}")
+        print(f"  Best checkpoint:   {best_dir}  (val_loss={best_val_loss:.4f})")
 
 
 if __name__ == "__main__":
