@@ -1,3 +1,23 @@
+# Experiment MTP OpenVLA :   
+## Notice
+
+<hr style="border: 2px solid gray;"></hr>
+
+- I initalized this repo from "https://github.com/openvla/openvla" codes.
+- I added codes for finetuning and making dataset. Please see commit history for checking what I add.
+
+<hr style="border: 2px solid gray;"></hr>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+<br>
+
 # OpenVLA: An Open-Source Vision-Language-Action Model
 
 [![arXiv](https://img.shields.io/badge/arXiv-2406.09246-df2a2a.svg?style=for-the-badge)](https://arxiv.org/abs/2406.09246)

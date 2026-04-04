@@ -59,7 +59,7 @@ def get_openvla_prompt(instruction: str, openvla_path: Union[str, Path]) -> str:
     if "v01" in openvla_path:
         return f"{SYSTEM_PROMPT} USER: What action should the robot take to {instruction.lower()}? ASSISTANT:"
     else:
-        return f"In: What action should the robot take to {instruction.lower()}?\nOut:"
+        return f"In: What action should the robot take to {instruction.lower()}?\nOut: "
 
 
 # === Server Interface ===
@@ -84,9 +84,16 @@ class OpenVLAServer:
         ).to(self.device)
 
         # [Hacky] Load Dataset Statistics from Disk (if passing a path to a fine-tuned model)
+        self.default_unnorm_key = None
         if os.path.isdir(self.openvla_path):
             with open(Path(self.openvla_path) / "dataset_statistics.json", "r") as f:
                 self.vla.norm_stats = json.load(f)
+            
+            if self.vla.norm_stats:
+                self.default_unnorm_key = list(self.vla.norm_stats.keys())[0]
+                print(f"[deploy] dataset_statistics.json 로드 완료")
+                print(f"[deploy] 사용 가능한 키: {list(self.vla.norm_stats.keys())}")
+                print(f"[deploy] 기본 unnorm_key: '{self.default_unnorm_key}'")
 
     def predict_action(self, payload: Dict[str, Any]) -> str:
         try:
@@ -97,12 +104,12 @@ class OpenVLAServer:
 
             # Parse payload components
             image, instruction = payload["image"], payload["instruction"]
-            unnorm_key = payload.get("unnorm_key", None)
+            unnorm_key = payload.get("unnorm_key", self.default_unnorm_key)
 
             # Run VLA Inference
             prompt = get_openvla_prompt(instruction, self.openvla_path)
             inputs = self.processor(prompt, Image.fromarray(image).convert("RGB")).to(self.device, dtype=torch.bfloat16)
-            action = self.vla.predict_action(**inputs, unnorm_key=unnorm_key, do_sample=False)
+            action = self.vla.predict_action(**inputs, unnorm_key=unnorm_key, do_sample=False, use_cache=False)
             if double_encode:
                 return JSONResponse(json_numpy.dumps(action))
             else:

@@ -1,5 +1,18 @@
+# Training datasets. You can download files from "https://huggingface.co/datasets/s0nh/MTP_Franka_Dataset"
 dataset/
+
 openvla.egg-info/
+
+# Python IR code
 __pycache__/
+
+# Training logs
 wandb/
+
+# Virtual environment
 venv/
+
+# The files to run the trained models (Weights)
+runs/best
+
+adapter-tmp/
