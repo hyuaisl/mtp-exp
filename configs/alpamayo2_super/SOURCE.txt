@@ -1,0 +1,3 @@
+revision: 00554695e729a6ff0b6281fd2c81b18d06e33dbe
+repo: nvidia/Alpamayo2-Super
+license: OpenMDW-1.1 (LICENSE in this folder, from the source repository)

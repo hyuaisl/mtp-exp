@@ -1,0 +1,56 @@
+{
+ "args": {
+  "weights": "checkpoints/Alpamayo-MTP-K8/model.pt",
+  "test_set": "data/test72.parquet",
+  "out": "results/head_sweep",
+  "heads": "1,2,3,4,5,6,7,8",
+  "repeats": 3,
+  "precondition_s": 180.0,
+  "gate_retries": 3,
+  "max_coc": 256,
+  "limit": null,
+  "model_args": "configs/model_args.json",
+  "backbone": "configs/qwen3_vl_2b",
+  "teacher": "configs/alpamayo2_super"
+ },
+ "model": {
+  "model": "Alpamayo-MTP-K8",
+  "heads": 8,
+  "param_dtype": "torch.bfloat16",
+  "prefill_attn": "sdpa",
+  "layers": 28,
+  "hidden": 2048,
+  "vocab_rows": 155776,
+  "future_id0": 152669,
+  "n_action": 128,
+  "sid": {
+   "cot_start": 155677,
+   "cot_end": 155678,
+   "traj_future_start": 155681,
+   "traj_future_end": 155683,
+   "im_end": 151645,
+   "pad": 151643
+  }
+ },
+ "test_set": {
+  "file": "data/test72.parquet",
+  "rows": 72
+ },
+ "n_windows": 72,
+ "versions": {
+  "torch": "2.12.1+cu130",
+  "cuda": "13.0",
+  "transformers": "4.57.1",
+  "flash_attn": "2.8.3.post1",
+  "gpu": "NVIDIA Thor"
+ },
+ "clocks_at_start": {
+  "gpu_hz": "1575000000",
+  "gpu_min_hz": "1575000000",
+  "gpu_max_hz": "1575000000",
+  "emc_hz": "4266000000",
+  "emc_state": "Nominal table, nominal refresh interval"
+ },
+ "checkpoint_sha256": "f714906dbf1dac73fa6c5aaaf3fc526b1dc3cce97a76075c45384b364c37f01d",
+ "test_set_sha256": "d5fa49a77c6a16d7121525a2bbc80ed7a899b7aa59d31a57eeba2f7684765030"
+}

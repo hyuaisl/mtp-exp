@@ -1,0 +1,4 @@
+repo: Qwen/Qwen3-VL-2B-Instruct
+revision: 89644892e4d85e24eaac8bacfd4f463576704203
+files: config / tokenizer / processor only (no weights; the weights come from the checkpoint)
+license: Apache-2.0 (LICENSE in this folder)

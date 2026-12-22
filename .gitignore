@@ -1,0 +1,8 @@
+# downloaded (scripts/download.sh) and build products; results/ (measurements and figures) is tracked
+checkpoints/
+data/
+.venv/
+.build/
+.torch_extensions/
+__pycache__/
+*.pyc

@@ -1,0 +1,17 @@
+#!/bin/bash
+# Root-owned benchmark preparation for Jetson Thor (installed as /usr/local/sbin/thor-bench-prep by install_thor_bench_prep.sh; run_sweep.sh
+# calls it with `sudo -n`): checks that the power mode is 0 (MAXN), locks the clocks (jetson_clocks) and starts a 1 Hz reader of the EMC
+# over-temperature state into /tmp/emc_state (read by the DRAM gate of alpamayo_mtp/benchmark/thor.py). Takes no arguments, so the
+# sudoers rule cannot be used for anything else. The power mode is only checked, not set: changing it can ask for a reboot and wait
+# for an answer.
+set -e
+if [ "$(nvpmodel -q 2> /dev/null | grep -Ex '[0-9]+' | tail -n 1)" != 0 ]; then
+  echo "power mode is not 0 (MAXN): run 'sudo nvpmodel -m 0', reboot if it asks, then run this again" >&2
+  exit 1
+fi
+jetson_clocks
+if ! pgrep -f "over_temp_stat[e]" > /dev/null; then
+  nohup bash -c "while true; do cat /sys/kernel/debug/bpmp/debug/emc/over_temp_state > /tmp/emc_state.tmp; mv /tmp/emc_state.tmp /tmp/emc_state; sleep 1; done" > /dev/null 2>&1 &
+fi
+sleep 3
+test -s /tmp/emc_state
